@@ -34,7 +34,9 @@ object PiWidgetIcons {
     // its bitmap resident skips the fallback flash entirely (no flicker).
     private val mem = LruCache<String, Bitmap>(64)
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val inFlight = HashSet<String>()
+    // Waiters share one network fetch per sanitized path; every caller gets
+    // the decoded bitmap (or null on failure) when the fetch finishes.
+    private val inFlight = HashMap<String, MutableList<(Bitmap?) -> Unit>>()
 
     fun peek(actionPath: String?): Bitmap? =
         actionPath?.let { mem.get(sanitize(it)) }
@@ -56,12 +58,14 @@ object PiWidgetIcons {
 
     fun load(context: android.content.Context, actionPath: String, onReady: (Bitmap?) -> Unit) {
         val file = sanitize(actionPath)
-        val started = synchronized(inFlight) { inFlight.add(file) }
-        if (!started) {
-            // Already being fetched: the in-flight load will push its own
-            // render; don't duplicate the network trip.
-            onReady(mem.get(file))
-            return
+        synchronized(inFlight) {
+            val pending = inFlight[file]
+            if (pending != null) {
+                // Already being fetched: piggyback on the same network trip.
+                pending.add(onReady)
+                return
+            }
+            inFlight[file] = mutableListOf(onReady)
         }
         io.launch {
             var bitmap: Bitmap? = null
@@ -85,13 +89,14 @@ object PiWidgetIcons {
                 if (bitmap != null) mem.put(file, bitmap)
             } catch (e: Exception) {
                 android.util.Log.w(TAG, "icon load failed: ${e.message}")
-            } finally {
-                synchronized(inFlight) { inFlight.remove(file) }
             }
-            try {
-                onReady(bitmap)
-            } catch (e: Exception) {
-                android.util.Log.w(TAG, "icon callback failed: ${e.message}")
+            val callbacks = synchronized(inFlight) { inFlight.remove(file) }.orEmpty()
+            for (callback in callbacks) {
+                try {
+                    callback(bitmap)
+                } catch (e: Exception) {
+                    android.util.Log.w(TAG, "icon callback failed: ${e.message}")
+                }
             }
         }
     }

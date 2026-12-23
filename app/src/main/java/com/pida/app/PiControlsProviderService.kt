@@ -2,6 +2,7 @@ package com.pida.app
 
 import android.app.PendingIntent
 import android.content.Intent
+import android.graphics.drawable.Icon
 import android.os.SystemClock
 import android.service.controls.Control
 import android.service.controls.ControlsProviderService
@@ -67,6 +68,11 @@ class PiControlsProviderService : ControlsProviderService() {
     private var catalogCache: List<DeviceGroup>? = null
     @Volatile
     private var catalogAt = 0L
+
+    // Candidate ladders already handed to PiWidgetIcons.loadFirst. Failure
+    // stays here so missing icons (404) are fetched once per process, not on
+    // every state republish.
+    private val iconLoads = HashSet<String>()
 
     private suspend fun catalog(): List<DeviceGroup> {
         val cached = catalogCache
@@ -551,6 +557,52 @@ class PiControlsProviderService : ControlsProviderService() {
     private fun controlById(id: String, group: DeviceGroup, state: Map<String, Any?>?): Control? =
         controlsFor(group, state, stateless = false).firstOrNull { it.controlId == id }
 
+    // ---- icons ----
+
+    /**
+     * Per-control custom icon from the server's /api/icon/<action> PNGs,
+     * using the same memory/disk cache as home-screen widgets. A miss
+     * schedules one background fetch per candidate ladder; when it lands,
+     * subscribed panel controls are republished with the icon attached.
+     */
+    private fun customIcon(candidates: Array<out String?>?): Icon? {
+        val paths = candidates?.filterNotNull().orEmpty()
+        if (paths.isEmpty()) return null
+        val bitmap = paths.asSequence()
+            .mapNotNull { PiWidgetIcons.peekCached(applicationContext, it) }
+            .firstOrNull()
+        if (bitmap != null) return Icon.createWithBitmap(bitmap)
+        val key = paths.joinToString("|")
+        val start = synchronized(iconLoads) { iconLoads.add(key) }
+        if (start) {
+            PiWidgetIcons.loadFirst(applicationContext, paths.toTypedArray()) { loaded ->
+                if (loaded != null) {
+                    synchronized(iconLoads) { iconLoads.remove(key) }
+                    republishSubscribedWithIcons()
+                }
+            }
+        }
+        return null
+    }
+
+    /** Rebuild controls for live panel subscribers after icons arrive. */
+    private fun republishSubscribedWithIcons() {
+        val groups = catalogCache ?: return
+        val ids = synchronized(subscribers) { subscribers.keys.toList() }
+        for (id in ids) {
+            val control = when {
+                id.startsWith("ctl:") -> parseCtl(id, groups)?.group?.let { group ->
+                    controlById(id, group, stateCache.getGroupState(group.path))
+                }
+                id.startsWith("btn:") -> groups.firstOrNull { group ->
+                    group.legacy.any { "btn:${it.path}" == id }
+                }?.let { group -> controlById(id, group, null) }
+                else -> null
+            }
+            if (control != null) publishControl(id, control)
+        }
+    }
+
     // ---- template building ----
 
     private fun controlsFor(
@@ -561,23 +613,31 @@ class PiControlsProviderService : ControlsProviderService() {
         val out = mutableListOf<Control>()
         val spec = group.setAction
         val subtitle = if (spec != null) stateSubtitle(spec, state) else "Action"
+        val groupIcons = arrayOf<String?>(
+            group.legacy.firstOrNull()?.path, spec?.path, group.path)
 
         if (spec != null) {
             val main = mainTemplateFor(group, spec, state)
             val mainSubtitle = if (spec.outputs.isEmpty()) group.title else subtitle
             if (main != null) {
                 out += statefulControl("ctl:${group.path}", group.title, mainSubtitle,
-                    group.deviceType, main, stateless, bodyToggles = spec.toggleParam != null)
+                    group.deviceType, main, stateless, bodyToggles = spec.toggleParam != null,
+                    iconCandidates = groupIcons)
             } else {
                 // Outputs-only action: read-only control showing real state.
                 out += statefulControl("ctl:${group.path}", group.title, subtitle,
-                    group.deviceType, StatelessTemplate("tpl_state_${group.path}"), stateless)
+                    group.deviceType, StatelessTemplate("tpl_state_${group.path}"), stateless,
+                    iconCandidates = groupIcons)
             }
             for (extra in spec.rangeParams.drop(1)) {
+                val extraIcon = group.legacy.firstOrNull {
+                    it.title.equals(extraLabel(extra.name), ignoreCase = true)
+                }?.path
                 out += statefulControl(
                     "ctl:${group.path}:${extra.name}", extraLabel(extra.name),
                     valueLabel(extra, state), group.deviceType,
-                    rangeTemplate(group, extra, state), stateless)
+                    rangeTemplate(group, extra, state), stateless,
+                    iconCandidates = arrayOf<String?>(extraIcon, *groupIcons))
             }
         }
         for (btn in group.legacy) {
@@ -585,7 +645,8 @@ class PiControlsProviderService : ControlsProviderService() {
             out += statefulControl(
                 "btn:${btn.path}", btn.title, "Tap to run · ${group.title}",
                 group.deviceType, ToggleTemplate("tpl_btn_${btn.path}", ControlButton(on, "dispatch")),
-                stateless, bodyToggles = true)
+                stateless, bodyToggles = true,
+                iconCandidates = arrayOf(btn.path))
         }
         return out
     }
@@ -675,25 +736,35 @@ class PiControlsProviderService : ControlsProviderService() {
         deviceType: Int,
         template: ControlTemplate,
         stateless: Boolean,
-        bodyToggles: Boolean = false
+        bodyToggles: Boolean = false,
+        iconCandidates: Array<out String?>? = null
     ): Control = if (stateless) {
-        statelessControl(id, title, subtitle, deviceType)
+        statelessControl(id, title, subtitle, deviceType, iconCandidates)
     } else {
-        Control.StatefulBuilder(id, getTapPendingIntent(id))
+        val builder = Control.StatefulBuilder(id, getTapPendingIntent(id))
             .setTitle(title)
             .setSubtitle(subtitle)
             .setDeviceType(deviceType)
             .setStatus(Control.STATUS_OK)
             .setControlTemplate(template)
-            .build()
+        customIcon(iconCandidates)?.let { builder.setCustomIcon(it) }
+        builder.build()
     }
 
-    private fun statelessControl(id: String, title: String, subtitle: String, deviceType: Int): Control =
-        Control.StatelessBuilder(id, getTapPendingIntent(id))
+    private fun statelessControl(
+        id: String,
+        title: String,
+        subtitle: String,
+        deviceType: Int,
+        iconCandidates: Array<out String?>? = null
+    ): Control {
+        val builder = Control.StatelessBuilder(id, getTapPendingIntent(id))
             .setTitle(title)
             .setSubtitle(subtitle)
             .setDeviceType(deviceType)
-            .build()
+        customIcon(iconCandidates)?.let { builder.setCustomIcon(it) }
+        return builder.build()
+    }
 
     private fun buildErrorControl(controlId: String, title: String): Control =
         Control.StatefulBuilder(controlId, getTapPendingIntent(controlId))
