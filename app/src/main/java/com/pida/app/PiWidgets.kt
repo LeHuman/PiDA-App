@@ -43,12 +43,18 @@ object PiWidgets {
 
     /**
      * Re-render one widget id from cache. error=true marks a failed last
-     * dispatch for that instance: the badge draws red until the next push.
+     * dispatch for that instance; pending=true marks an in-flight one-shot
+     * dispatch. Both badges are transient until the next render push.
      */
-    fun render(context: android.content.Context, appWidgetId: Int, error: Boolean = false) {
+    fun render(
+        context: android.content.Context,
+        appWidgetId: Int,
+        error: Boolean = false,
+        pending: Boolean = false
+    ) {
         try {
             val manager = AppWidgetManager.getInstance(context) ?: return
-            val views = viewsFor(context, appWidgetId, error) ?: return
+            val views = viewsFor(context, appWidgetId, error, pending) ?: return
             manager.updateAppWidget(appWidgetId, views)
         } catch (e: Exception) {
             android.util.Log.w(TAG, "widget $appWidgetId render failed: ${e.message}")
@@ -80,7 +86,8 @@ object PiWidgets {
     private fun viewsFor(
         context: android.content.Context,
         appWidgetId: Int,
-        error: Boolean
+        error: Boolean,
+        pending: Boolean
     ): RemoteViews? {
         val binding = readBinding(context, appWidgetId)
             ?: return textViews(context, "Unavailable\nRe-add")
@@ -92,7 +99,7 @@ object PiWidgets {
 
         return when (binding.kind) {
             PiAppWidgetProvider.KIND_TOGGLE -> toggleViews(context, binding, appWidgetId, groups, loadIcon = true, error = error)
-            else -> buttonViews(context, binding, appWidgetId, groups, loadIcon = true, error = error)
+            else -> buttonViews(context, binding, appWidgetId, groups, loadIcon = true, error = error, pending = pending)
         }
     }
 
@@ -147,21 +154,38 @@ object PiWidgets {
         appWidgetId: Int,
         groups: List<DeviceGroup>,
         loadIcon: Boolean,
-        error: Boolean
+        error: Boolean,
+        pending: Boolean
     ): RemoteViews {
         val action = groups.firstOrNull { it.path == binding.group }
             ?.legacy?.firstOrNull { it.path == binding.action }
             ?: return staleViews(context)
 
         val views = RemoteViews(context.packageName, R.layout.widget_button)
+        val cache = StateCache.getInstance(context)
+        val lastResult = cache.getButtonResult(action.path)
+        val age = System.currentTimeMillis() - cache.getButtonResultAt(action.path)
+        val recentSuccess = lastResult == true && age in 0 until PiAppWidgetProvider.SUCCESS_BADGE_MS
+        val status = when {
+            pending -> ", running"
+            error || lastResult == false -> ", failed"
+            recentSuccess -> ", succeeded"
+            else -> ""
+        }
         views.setContentDescription(
             R.id.widget_icon,
-            "${ControlCatalog.prettifyGroup(action.group)}: ${action.title}")
-        // Buttons have no state of their own; the badge stays hidden unless
-        // the last dispatch failed (red dot), where the render push carries
-        // the flag.
-        if (error) {
-            views.setImageViewResource(R.id.widget_badge, R.drawable.badge_error)
+            "${ControlCatalog.prettifyGroup(action.group)}: ${action.title}$status")
+        // Single-trigger scripts have no device state, so the badge reflects
+        // the dispatch outcome: amber while running, green dot on success
+        // (briefly, then it fades from the next render), red dot on failure.
+        val badge = when {
+            pending -> R.drawable.badge_unknown
+            error || lastResult == false -> R.drawable.badge_error
+            recentSuccess -> R.drawable.badge_on
+            else -> null
+        }
+        if (badge != null) {
+            views.setImageViewResource(R.id.widget_badge, badge)
             views.setViewVisibility(R.id.widget_badge, android.view.View.VISIBLE)
         } else {
             views.setViewVisibility(R.id.widget_badge, android.view.View.GONE)

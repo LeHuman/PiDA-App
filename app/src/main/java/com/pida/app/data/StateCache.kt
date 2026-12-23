@@ -120,6 +120,29 @@ class StateCache private constructor(context: Context) {
         out
     }
 
+    // ---- legacy button last dispatch result ----
+
+    /** Last one-shot dispatch outcome per action path (true = succeeded). */
+    fun putButtonResult(path: String, success: Boolean) = synchronized(lock) {
+        val edit = prefs.edit().putBoolean(BUTTON_RESULT_PREFIX + path, success)
+        if (success) {
+            edit.putLong(BUTTON_RESULT_TIME_PREFIX + path, System.currentTimeMillis())
+        } else {
+            edit.remove(BUTTON_RESULT_TIME_PREFIX + path)
+        }
+        edit.apply()
+    }
+
+    fun getButtonResult(path: String): Boolean? = synchronized(lock) {
+        val key = BUTTON_RESULT_PREFIX + path
+        if (prefs.contains(key)) prefs.getBoolean(key, false) else null
+    }
+
+    /** Wall-clock time of the last successful dispatch (0 when unknown). */
+    fun getButtonResultAt(path: String): Long = synchronized(lock) {
+        prefs.getLong(BUTTON_RESULT_TIME_PREFIX + path, 0L)
+    }
+
     // ---- helpers ----
 
     /** Parse a JSON object string into Map<String, Any?> (nested via fromJSON). */
@@ -163,6 +186,8 @@ class StateCache private constructor(context: Context) {
         private const val KEY_SCHEMA = "schema_json"
         private const val GROUP_PREFIX = "group_state:"
         private const val BUTTON_PREFIX = "btn:"
+        private const val BUTTON_RESULT_PREFIX = "btn_result:"
+        private const val BUTTON_RESULT_TIME_PREFIX = "btn_result_at:"
         private const val WIDGET_PREFIX = "widget_binding:"
 
         @Volatile

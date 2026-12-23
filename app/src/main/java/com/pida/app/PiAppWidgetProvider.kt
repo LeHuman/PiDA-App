@@ -11,6 +11,7 @@ import com.pida.app.data.StateCache
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -169,25 +170,37 @@ class PiAppWidgetProvider : AppWidgetProvider() {
     }
 
     /** Legacy no-arg action: fire and log, no state verification — the same
-     * semantics the tiles render legacy buttons with. */
+     * semantics the tiles render legacy buttons with. The badge shows the
+     * last dispatch outcome: amber while running, a brief green dot on
+     * success, red dot on failure. */
     private fun buttonTap(context: Context, appWidgetId: Int) {
         val binding = PiWidgets.readBinding(context, appWidgetId) ?: return
         val actionPath = binding.action ?: return
         android.util.Log.i(TAG, "button tap $actionPath")
+        PiWidgets.render(context, appWidgetId, pending = true)
         dispatchScope.launch {
             val api = PiApiClient.getInstance(PreferencesManager.getInstance(context))
+            val cache = StateCache.getInstance(context)
             api.dispatchLegacy(actionPath)
                 .onSuccess {
                     android.util.Log.i(TAG, "button dispatched $actionPath")
+                    cache.putButtonResult(actionPath, true)
+                    PiWidgets.render(context, appWidgetId)
+                    // Clear the green dot after a short confirmation beat
+                    // (expiry is also enforced at render time via its timestamp).
+                    launch {
+                        delay(SUCCESS_BADGE_MS + 50)
+                        PiWidgets.render(context, appWidgetId)
+                    }
                     // Buttons (esp. group resets) change groups beyond their own.
                     PiStateSync.scheduleAfterAction(context)
                 }
                 .onFailure { t ->
                     android.util.Log.w(TAG, "button failed: ${PiApiClient.friendlyError(t)}")
-                    // Red badge on the button tile until the next push.
+                    cache.putButtonResult(actionPath, false)
                     PiWidgets.render(context, appWidgetId, error = true)
                     // Transient failures (lane superseded, load): settle
-                    // passes re-read truth and clear the red badge.
+                    // passes re-read truth; the badge keeps the last result.
                     PiStateSync.scheduleAfterAction(context)
                 }
         }
@@ -214,6 +227,9 @@ class PiAppWidgetProvider : AppWidgetProvider() {
          * the appWidgetId into whichever survives).
          */
         const val EXTRA_PIN_NONCE = "pida_nonce"
+
+        /** How long a successful one-shot widget shows its green dot. */
+        const val SUCCESS_BADGE_MS = 3_000L
 
         /**
          * Process-level scope for dispatches: outlives receiver teardown,

@@ -365,7 +365,7 @@ class MainActivity : AppCompatActivity() {
             for (action in group.legacy) {
                 entries += WidgetEntry(
                     title = action.title,
-                    subtitle = "One-shot run · no state shown",
+                    subtitle = "One-shot run · brief result badge",
                     iconPath = action.path,
                     iconCandidates = arrayOf(action.path),
                     extras = PiAppWidgetProvider.bindingExtras(
