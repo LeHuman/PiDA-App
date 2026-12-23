@@ -17,7 +17,7 @@ android {
         // Local fallbacks track the latest release so a local debug build
         // still installs over a released one (no versionCode downgrade).
         versionCode = (project.findProperty("versionCode") as String?)?.toInt() ?: 120
-        versionName = (project.findProperty("versionName") as String?) ?: "1.0.0"
+        versionName = (project.findProperty("versionName") as String?) ?: "1.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
